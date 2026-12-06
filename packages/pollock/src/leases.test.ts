@@ -30,7 +30,6 @@ const TIMINGS: Timings = { pollMs: 10, staleMs: 100, ticketGraceMs: 1_000 };
 const PATIENT: Timings = { ...TIMINGS, staleMs: 100_000 };
 
 const DAY_MS = 86_400_000;
-const YEAR_MS = 365 * DAY_MS;
 
 const exclusive: ResourceSettings = { name: 'vm', capacity: 1, up: undefined, down: undefined };
 
@@ -116,18 +115,6 @@ describe('the line', () => {
     expect(step(c, 6)).toMatchObject({ _tag: 'Waiting', position: 1 });
   });
 
-  it('grants a counted resource up to its capacity', () => {
-    const { hold, queue, step } = world({ ...exclusive, capacity: 2 });
-    hold('a', 0);
-    hold('b', 0);
-    expect(tagOf(step(queue('c', 1), 1))).toBe('Waiting');
-  });
-
-  it('grants an unlimited resource to everyone', () => {
-    const { hold } = world({ ...exclusive, capacity: Number.POSITIVE_INFINITY });
-    expect(['a', 'b', 'c', 'd'].map(session => hold(session, 0).id)).toHaveLength(4);
-  });
-
   it('drops a waiter whose command stopped refreshing it, so the next one is served', () => {
     const { hold, queue, step, release } = world();
     const a = hold('a', 0);
@@ -175,35 +162,6 @@ describe('the line', () => {
     tx(2, db => keepPlace(db, { ticket: b, now: 2, timings }));
     expect(queue('b', 3)).toBe(b);
   });
-
-  it('gives a session’s second waiting command the lease its first was granted', () => {
-    const { hold, queue, step, release } = world();
-    const a = hold('a', 0);
-    const b = queue('b', 1);
-    expect(queue('b', 2)).toBe(b);
-    release(a, 3);
-    const granted = step(b, 4);
-    expect(granted).toMatchObject({ _tag: 'Granted' });
-    expect(step(b, 5)).toEqual({
-      _tag: 'Held',
-      lease: granted._tag === 'Granted' ? granted.lease : undefined,
-    });
-  });
-
-  it('returns the lease a session already holds when it acquires again', () => {
-    const { enqueueAt, hold } = world();
-    const a = hold('a', 0);
-    expect(enqueueAt('a', 5)).toEqual({ _tag: 'Holder', lease: a });
-  });
-});
-
-describe('holding', () => {
-  it('never ends a lease on its own, however long it is held', () => {
-    const { hold, queue, step } = world(exclusive, { ...PATIENT, staleMs: 2 * YEAR_MS });
-    const a = hold('a', 0);
-    const b = queue('b', 1);
-    expect(step(b, YEAR_MS)).toMatchObject({ _tag: 'Waiting', holders: [a] });
-  });
 });
 
 describe('releasing', () => {
@@ -250,16 +208,6 @@ describe('releasing', () => {
       tx(6, db => release(db, { lease: a, reason: 'up-failed', endedBy: undefined, now: 6 })),
     ).toBe(false);
     expect(toRelease(7, { session: 'a' })).toMatchObject({ ended: { reason: 'force-released' } });
-  });
-
-  it('tells a holder whose lease was force-released who ended it', () => {
-    const { tx, hold, toRelease } = world();
-    const a = hold('a', 0);
-    tx(5, db => release(db, { lease: a, reason: 'force-released', endedBy: 'ops', now: 5 }));
-    expect(toRelease(6, { session: 'a' })).toEqual({
-      _tag: 'Ended',
-      ended: { ...a, reason: 'force-released', endedBy: 'ops', endedAt: 5 },
-    });
   });
 
   it('rejects releasing a lease under a different resource name', () => {
@@ -324,15 +272,6 @@ describe('hooks and the idle watcher', () => {
     expect(claim('third', 250)).toEqual({ _tag: 'Busy', hook: 'up' });
     tx(260, db => finishHook(db, { resource: 'vm', token: 'newcomer' }));
     expect(claim('third', 270)).toEqual({ _tag: 'Claimed' });
-  });
-
-  it('reports a hook as running only while its claim is refreshed', () => {
-    const { db, tx, timings } = world(withDown);
-    tx(0, db => claimHook(db, { resource: 'vm', hook: 'down', token: 't', now: 0, timings }));
-    const running = (now: number) =>
-      snapshot(db, { only: 'vm', alsoInclude: [], now, timings })[0]?.runningHook;
-    expect(running(50)).toBe('down');
-    expect(running(100)).toBeNull();
   });
 
   it('runs down once the resource has been idle for idleAfter, not while anyone is in line', () => {

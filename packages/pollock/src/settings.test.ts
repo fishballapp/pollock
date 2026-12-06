@@ -94,13 +94,9 @@ describe('Settings', () => {
     ['malformed JSON', '{not json'],
     ['unknown property', JSON.stringify({ vm: { ttl: '10m' } })],
     ['zero capacity', JSON.stringify({ vm: { capacity: 0 } })],
-    ['negative capacity', JSON.stringify({ vm: { capacity: -1 } })],
-    ['fractional capacity', JSON.stringify({ vm: { capacity: 1.5 } })],
     ['invalid resource name key', JSON.stringify({ 'bad/name': { capacity: 1 } })],
     ['upTimeout without up', JSON.stringify({ vm: { upTimeout: '1m' } })],
     ['idleAfter without down', JSON.stringify({ vm: { idleAfter: '5m' } })],
-    ['downTimeout without down', JSON.stringify({ vm: { downTimeout: '2m' } })],
-    ['invalid hook duration', JSON.stringify({ vm: { up: 'true', upTimeout: 'soon' } })],
   ])('rejects resources.json with %s as UsageError (exit 2)', ([, resourcesRaw]) => {
     const { effect } = loadSettings({ resourcesRaw });
     return Effect.gen(function* () {

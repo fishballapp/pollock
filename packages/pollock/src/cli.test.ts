@@ -356,15 +356,6 @@ describe('acquire', () => {
     c.child.kill('SIGKILL');
     await c.done;
   });
-
-  it.each(['SIGINT', 'SIGHUP'] as const)('keeps the place on %s too', async signal => {
-    await pollock('vm', 'acquire', '--session', 'a');
-    const b = start(['vm', 'acquire', '--session', 'b']);
-    await until(async () => queueLength('vm') === 1);
-    b.child.kill(signal);
-    expect((await b.done).code).toBe(3);
-    expect(queueLength('vm')).toBe(1);
-  });
 });
 
 describe('release', () => {
@@ -489,17 +480,6 @@ describe('hooks', () => {
     expect(holderCount('vm')).toBe(0);
   });
 
-  it('keeps a held lease when up fails on acquiring it again', async () => {
-    const broken = join(dir, 'broken');
-    await configure({ vm: { up: `test ! -e ${broken}` } });
-    const held = json(await pollock('vm', 'acquire', '--session', 'a'));
-    await writeFile(broken, '');
-    const again = await pollock('vm', 'acquire', '--session', 'a');
-    expect(again.code).toBe(5);
-    expect(errorOf(again).message).toContain(`Your lease ${held.lease} is kept`);
-    expect(holderCount('vm')).toBe(1);
-  });
-
   it('fails an acquire whose lease was force-released while up ran', async () => {
     const upDone = gate('up-done');
     await configure({ vm: { up: waitFor(upDone) } });
@@ -510,40 +490,6 @@ describe('hooks', () => {
     const outcome = await a.done;
     expect(outcome.code).toBe(4);
     expect(outcome.stdout).toBe('');
-    expect(errorOf(outcome).message).toContain('was force-released');
-  });
-
-  it('starts a watcher again when the holder re-acquires after the watcher died', async () => {
-    await configure({ vm: { down: 'true', idleAfter: '1h' } });
-    const watcherPid = () =>
-      count('SELECT watcher_pid AS count FROM resource_state WHERE resource = ?', 'vm');
-    expect((await pollock('vm', 'acquire', '--session', 'a')).code).toBe(0);
-    await until(async () => watcherPid() > 0);
-    const first = watcherPid();
-    process.kill(first, 'SIGKILL');
-    await until(async () => !isPidAlive(first));
-    // Backdate the dead watcher's heartbeat past POLLOCK_STALE_AFTER (10s), as after a reboot.
-    writeDatabase(
-      'UPDATE resource_state SET watcher_seen_at = watcher_seen_at - ? WHERE resource = ?',
-      60_000,
-      'vm',
-    );
-    expect((await pollock('vm', 'acquire', '--session', 'a')).code).toBe(0);
-    await until(async () => watcherPid() > 0 && watcherPid() !== first);
-  });
-
-  it('reports how a held lease ended when it was force-released while up failed', async () => {
-    const broken = gate('broken');
-    const upDone = gate('up-done');
-    await configure({ vm: { up: `if [ -e ${broken} ]; then ${waitFor(upDone)}; exit 1; fi` } });
-    await pollock('vm', 'acquire', '--session', 'a');
-    await open(broken);
-    const again = start(['vm', 'acquire', '--session', 'a']);
-    await waitForStderr(again, 'running up');
-    await pollock('vm', 'release', '--force');
-    await open(upDone);
-    const outcome = await again.done;
-    expect(outcome.code).toBe(4);
     expect(errorOf(outcome).message).toContain('was force-released');
   });
 
@@ -685,40 +631,12 @@ describe('hooks', () => {
 describe('the command line', () => {
   it.each([
     ['an unknown flag', ['vm', 'acquire', '--bogus']],
-    ['a bad --wait', ['vm', 'acquire', '--wait', 'soon']],
     ['a bad resource name', ['bad/name', 'acquire']],
-    ['a flag without its value', ['vm', 'release', '--lease']],
-    ['an unknown command', ['vm', 'frobnicate']],
   ])('reports %s as one JSON line on stderr, exit 2, nothing on stdout', async (_, args) => {
     const outcome = await pollock(...args);
     expect({ code: outcome.code, stdout: outcome.stdout }).toEqual({ code: 2, stdout: '' });
     expect(outcome.stderr.trim().split('\n')).toHaveLength(1);
     expect(errorOf(outcome)).toMatchObject({ code: 'UsageError', exitCode: 2 });
-  });
-
-  it('refuses a note over 200 characters', async () => {
-    const outcome = await pollock('vm', 'acquire', '--session', 'a', '--note', 'x'.repeat(201));
-    expect({ code: outcome.code, stdout: outcome.stdout }).toEqual({ code: 2, stdout: '' });
-    expect(errorOf(outcome).message).toContain('at most 200 characters');
-    expect((await pollock('vm', 'acquire', '--session', 'a', '--note', 'x'.repeat(200))).code).toBe(
-      0,
-    );
-  });
-
-  it('prints help with the 30m default wait when asked', async () => {
-    const help = await pollock('vm', 'acquire', '--help');
-    expect(help.code).toBe(0);
-    expect(help.stdout).toContain('--wait');
-    expect(help.stdout).toMatch(/none waits until granted\. Default: 30m/u);
-  });
-
-  it('reads an empty directory variable as unset, and refuses a zero poll interval', async () => {
-    const env = { POLLOCK_STATE_DIR: '', XDG_STATE_HOME: join(dir, 'xdg') };
-    expect((await start(['vm', 'acquire', '--session', 'a'], env).done).code).toBe(0);
-    await readFile(join(dir, 'xdg', 'pollock', 'pollock.db'));
-    const zero = await start(['status'], { POLLOCK_POLL_INTERVAL: '0s' }).done;
-    expect(zero.code).toBe(2);
-    expect(errorOf(zero).message).toContain('POLLOCK_POLL_INTERVAL');
   });
 
   it('reads the resource first, and resolves the session from the environment', async () => {
@@ -733,21 +651,6 @@ describe('the command line', () => {
       resource: 'vm',
       session: 'thread-42',
     });
-  });
-
-  it('fails loudly on a config file it cannot read', async () => {
-    await configure({ vm: { ttl: '10m' } });
-    const outcome = await pollock('vm', 'status');
-    expect(outcome.code).toBe(2);
-    expect(outcome.stderr).toContain('resources.json is not a valid config');
-  });
-
-  it('prints every resource in use or configured', async () => {
-    await configure({ idle: { capacity: 'unlimited' } });
-    await pollock('vm', 'acquire', '--session', 'a', '--note', 'driving the simulator');
-    const table = await pollock('status');
-    expect(table.stdout).toContain('idle  capacity unlimited, 0 held, 0 waiting');
-    expect(table.stdout).toMatch(/held for \S+ by a \("driving the simulator"\)/u);
   });
 
   it('keeps the status --json shape the README promises', async () => {

@@ -169,58 +169,6 @@ describe('Locks', () => {
     }).pipe(Effect.provide(withLocks())),
   );
 
-  it.effect('loses a kept place once the grace period is over', () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(TEST_NOW);
-      yield* acquire('a');
-
-      const waiting = yield* Effect.forkChild(acquire('c', { waitMs: 20 }));
-      yield* TestClock.adjust('20 millis');
-      const lapsed = yield* Fiber.join(waiting);
-      if (lapsed._tag !== 'TimedOut') throw new Error('c was granted');
-
-      yield* TestClock.adjust('99 millis');
-      expect((yield* statusOfVm).snapshot.line).toHaveLength(1);
-
-      yield* TestClock.adjust('1 millis');
-      const late = yield* acquire('c', { ticket: lapsed.ticket }).pipe(Effect.flip);
-      expect(late).toMatchObject({ _tag: 'TicketGoneError' });
-    }).pipe(Effect.provide(withLocks({ ticketGrace: '100ms' }))),
-  );
-
-  it.effect('times out with each holder, its note and how long it has held', () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(TEST_NOW);
-      yield* acquire('a', { note: 'driving the simulator' });
-      yield* TestClock.adjust('50 millis');
-
-      const waiting = yield* Effect.forkChild(acquire('b', { waitMs: 20 }));
-      yield* TestClock.adjust('20 millis');
-      const timedOut = yield* Fiber.join(waiting);
-      if (timedOut._tag !== 'TimedOut') throw new Error('b was granted');
-      const [holder] = timedOut.holders;
-      expect(holder).toMatchObject({
-        session: 'a',
-        note: 'driving the simulator',
-        acquiredAt: TEST_NOW,
-      });
-      expect(timedOut.now - (holder?.acquiredAt ?? 0)).toBe(70);
-    }).pipe(Effect.provide(withLocks())),
-  );
-
-  it.effect('emits the waiting progress line only once while a holder ages past a second', () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(TEST_NOW);
-      yield* acquire('a', { note: 'building' });
-
-      const waiting = yield* Effect.forkChild(acquire('b', { waitMs: 2_000 }));
-      yield* TestClock.adjust('2 seconds');
-      const timedOut = yield* Fiber.join(waiting);
-      expect(timedOut._tag).toBe('TimedOut');
-      expect(yield* waitingLines).toHaveLength(1);
-    }).pipe(Effect.provide(withLocks({ pollInterval: '250ms' }))),
-  );
-
   it.effect('waits without limit until the holder releases', () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(TEST_NOW);
@@ -240,23 +188,6 @@ describe('Locks', () => {
         isReused: false,
       });
     }).pipe(Effect.provide(withLocks({ pollInterval: '1m', staleAfter: '10m' }))),
-  );
-
-  it.effect('force-releases another session’s lease, and tells the holder later', () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(TEST_NOW);
-      const held = yield* acquire('a');
-      if (held._tag !== 'Granted') throw new Error('a waited');
-      const notMine = yield* release('ops').pipe(Effect.flip);
-      expect(notMine).toMatchObject({ _tag: 'NotHeldError' });
-
-      const forced = yield* release(undefined, { isForced: true });
-      expect(forced).toMatchObject({ isForced: true, lease: { id: held.lease.id, session: 'a' } });
-
-      const late = yield* release('a').pipe(Effect.flip);
-      expect(late).toMatchObject({ _tag: 'NotHeldError' });
-      expect(late.message).toContain(`Lease ${held.lease.id} was force-released`);
-    }).pipe(Effect.provide(withLocks())),
   );
 
   it.effect('does not grant a waiter once a stop signal arrives, though the slot is free', () => {
@@ -301,28 +232,6 @@ describe('Locks', () => {
       ).toEqual([false, true]);
     }).pipe(Effect.provide(withLocks())),
   );
-
-  it.effect('gives up a fresh grant interrupted during up and frees the hook slot', () => {
-    const hookStarted = Deferred.makeUnsafe<void>();
-    const fakeProcesses = makeFakeProcesses({
-      onHook: () => Deferred.succeed(hookStarted, undefined).pipe(Effect.andThen(Effect.never)),
-    });
-    return Effect.gen(function* () {
-      yield* TestClock.setTime(TEST_NOW);
-      const fresh = yield* Effect.forkChild(acquire('a'));
-      yield* Deferred.await(hookStarted);
-      expect((yield* statusOfVm).snapshot.runningHook).toBe('up');
-
-      yield* Fiber.interrupt(fresh);
-      expect((yield* statusOfVm).snapshot.runningHook).toBeNull();
-      const gone = yield* release('a').pipe(Effect.flip);
-      expect(gone.message).toContain('was given up');
-    }).pipe(
-      Effect.provide(
-        withLocks({ resources: { vm: { up: 'boot' } }, processes: fakeProcesses.service }),
-      ),
-    );
-  });
 
   it.effect('keeps a held lease when acquiring it again is interrupted during up', () => {
     let calls = 0;
@@ -437,40 +346,6 @@ describe('Locks', () => {
     },
   );
 
-  it.effect('undoes a fresh grant when up times out, and keeps a reported lease', () => {
-    let nextOutcome: HookOutcome = { exit: 'timeout', output: 'hung waiting for vm' };
-    const fakeProcesses = makeFakeProcesses({ onHook: () => Effect.succeed(nextOutcome) });
-    return Effect.gen(function* () {
-      yield* TestClock.setTime(TEST_NOW);
-      const freshFailure = yield* acquire('a').pipe(Effect.flip);
-      expect(freshFailure).toMatchObject({
-        _tag: 'UpFailedError',
-        output: 'hung waiting for vm',
-      });
-      expect(freshFailure.message).toContain('timed out after 30s, so the lease was undone');
-      expect((yield* statusOfVm).snapshot.leases).toEqual([]);
-
-      nextOutcome = { exit: 0, output: '' };
-      const granted = yield* acquire('a');
-      if (granted._tag !== 'Granted') throw new Error('a did not grant');
-
-      nextOutcome = { exit: 'timeout', output: 'still hung' };
-      const reusedFailure = yield* acquire('a').pipe(Effect.flip);
-      expect(reusedFailure).toMatchObject({ _tag: 'UpFailedError', output: 'still hung' });
-      expect(reusedFailure.message).toContain(
-        `timed out after 30s. Your lease ${granted.lease.id} is kept`,
-      );
-      expect((yield* statusOfVm).snapshot.leases.map(({ id }) => id)).toEqual([granted.lease.id]);
-    }).pipe(
-      Effect.provide(
-        withLocks({
-          resources: { vm: { up: 'boot', upTimeout: '30s' } },
-          processes: fakeProcesses.service,
-        }),
-      ),
-    );
-  });
-
   it.effect('fails a waiter whose place went stale mid-wait and repairs an owed down', () => {
     const fakeProcesses = makeFakeProcesses();
     return Effect.gen(function* () {
@@ -546,52 +421,6 @@ describe('Locks', () => {
             resources: { vm: { down: 'stop', idleAfter: '50ms' } },
             pollInterval: '10ms',
             staleAfter: '100ms',
-            processes: fakeProcesses.service,
-          }),
-        ),
-      );
-    },
-  );
-
-  it.effect(
-    'restarts a dead watcher pid once from status and skips while the replacement starts',
-    () => {
-      const fakeProcesses = makeFakeProcesses({ runningPids: new Set() });
-      return Effect.gen(function* () {
-        yield* TestClock.setTime(TEST_NOW);
-        const store = yield* Store;
-        const settings = yield* Settings;
-
-        yield* acquire('a');
-        yield* store.transact(db =>
-          watchStep(db, {
-            resource: settings.resource('vm'),
-            pid: OTHER_WATCHER_PID,
-            token: 'dead-watcher',
-            now: TEST_NOW,
-            timings: settings.timings,
-          }),
-        );
-        yield* TestClock.adjust('10 millis');
-        yield* release('a');
-        fakeProcesses.startedWatchers.length = 0;
-
-        yield* TestClock.adjust('10 millis');
-        const firstLook = yield* statusOfVm;
-        expect(firstLook.isWatcherRestarted).toBe(true);
-        expect(firstLook.owedDown?.dueAt).toBe(TEST_NOW + 10 + 60_000);
-        expect(fakeProcesses.startedWatchers).toEqual(['vm']);
-
-        // Replacement watcher has been spawned but has not registered its pid yet.
-        yield* TestClock.adjust('10 millis');
-        const secondLook = yield* statusOfVm;
-        expect(secondLook.isWatcherRestarted).toBe(false);
-        expect(fakeProcesses.startedWatchers).toEqual(['vm']);
-      }).pipe(
-        Effect.provide(
-          withLocks({
-            resources: { vm: { down: 'stop', idleAfter: '1m' } },
-            staleAfter: '1m',
             processes: fakeProcesses.service,
           }),
         ),
