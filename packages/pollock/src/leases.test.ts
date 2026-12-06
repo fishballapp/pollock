@@ -1,9 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import {
   claimHook,
   enqueue,
   expire,
+  finishDown,
   finishHook,
   giveUpUnreported,
   heartbeatHook,
@@ -15,6 +16,7 @@ import {
   markReported,
   owedDown,
   release,
+  replaceWatcher,
   type Step,
   snapshot,
   step,
@@ -27,13 +29,15 @@ const TIMINGS: Timings = { pollMs: 10, staleMs: 100, ticketGraceMs: 1_000 };
 /** Waiters never go stale, so only a kept place's grace matters. */
 const PATIENT: Timings = { ...TIMINGS, staleMs: 100_000 };
 
-const YEAR_MS = 365 * 86_400_000;
+const DAY_MS = 86_400_000;
+const YEAR_MS = 365 * DAY_MS;
 
 const exclusive: ResourceSettings = { name: 'vm', capacity: 1, up: undefined, down: undefined };
 
 /** A fresh database and helpers that each run one transaction at an explicit time. */
 const world = (resource: ResourceSettings = exclusive, timings: Timings = TIMINGS) => {
   const db = openDatabase(':memory:');
+  onTestFinished(() => db.close());
   const tx = <A>(now: number, body: (db: DatabaseSync) => A) =>
     inTransaction(db, () => {
       expire(db, { now, timings });
@@ -257,6 +261,28 @@ describe('releasing', () => {
       ended: { ...a, reason: 'force-released', endedBy: 'ops', endedAt: 5 },
     });
   });
+
+  it('rejects releasing a lease under a different resource name', () => {
+    const { tx, hold } = world();
+    const vmLease = hold('a', 0);
+    const wrongResource = tx(1, db =>
+      leaseToRelease(db, {
+        resource: 'other-vm',
+        session: 'a',
+        leaseId: vmLease.id,
+        isForced: true,
+      }),
+    );
+    expect(wrongResource).toEqual({ _tag: 'OtherResource', lease: vmLease });
+  });
+
+  it('prunes ended-lease records once they are a day old', () => {
+    const { tx, hold, toRelease } = world();
+    const lease = hold('a', 0);
+    tx(5, db => release(db, { lease, reason: 'force-released', endedBy: 'ops', now: 5 }));
+    expect(tagOf(toRelease(5 + DAY_MS - 1, { session: 'a' }))).toBe('Ended');
+    expect(tagOf(toRelease(5 + DAY_MS, { session: 'a' }))).toBe('NoLease');
+  });
 });
 
 describe('hooks and the idle watcher', () => {
@@ -292,6 +318,9 @@ describe('hooks and the idle watcher', () => {
     tx(210, db => heartbeatHook(db, { resource: 'vm', token: 'first', now: 210 }));
     tx(220, db => finishHook(db, { resource: 'vm', token: 'first' }));
     expect(hookOf()).toBe('newcomer');
+    expect(
+      snapshot(db, { only: 'vm', alsoInclude: [], now: 220, timings })[0]?.state?.hookSeenAt,
+    ).toBe(200);
     expect(claim('third', 250)).toEqual({ _tag: 'Busy', hook: 'up' });
     tx(260, db => finishHook(db, { resource: 'vm', token: 'newcomer' }));
     expect(claim('third', 270)).toEqual({ _tag: 'Claimed' });
@@ -390,5 +419,55 @@ describe('hooks and the idle watcher', () => {
       watcherPid: 1,
     });
     expect(look(153, 2)).toBe('down');
+  });
+
+  it('keeps down owed across finishDown when a new grant arrives mid-down', () => {
+    const { tx, hold, release, timings } = world(withDown);
+    const firstLease = hold('a', 0);
+    release(firstLease, 1);
+    expect(
+      tx(2, db => watchStep(db, { resource: withDown, pid: 1, token: 'w1', now: 2, timings })),
+    ).toBe('wait');
+    expect(
+      tx(52, db =>
+        watchStep(db, { resource: withDown, pid: 1, token: 'down-1', now: 52, timings }),
+      ),
+    ).toBe('down');
+
+    // A new holder arrives while down-1 is still running; finishDown must not clear its needsDown.
+    const secondLease = hold('b', 60);
+    tx(70, db =>
+      finishDown(db, { resource: 'vm', token: 'down-1', now: 70, exitCode: 0, output: '' }),
+    );
+    release(secondLease, 80);
+    expect(tx(80, db => owedDown(db, { resource: withDown, now: 80, timings }))).toEqual({
+      dueAt: 130,
+      isWatched: true,
+      watcherPid: 1,
+    });
+  });
+
+  it('ignores leaveWatch and replaceWatcher from a stale watcher pid or token', () => {
+    const { db, tx, hold, release, timings } = world(withDown);
+    release(hold('a', 0), 1);
+    expect(
+      tx(2, db => watchStep(db, { resource: withDown, pid: 1, token: 'w1', now: 2, timings })),
+    ).toBe('wait');
+    expect(
+      tx(102, db =>
+        watchStep(db, { resource: withDown, pid: 2, token: 'down-2', now: 102, timings }),
+      ),
+    ).toBe('down');
+
+    tx(103, db => leaveWatch(db, { resource: 'vm', pid: 1, downToken: 'down-1' }));
+    tx(104, db => replaceWatcher(db, { resource: 'vm', pid: 1, now: 104 }));
+    expect(
+      snapshot(db, { only: 'vm', alsoInclude: [], now: 104, timings })[0]?.state,
+    ).toMatchObject({
+      watcherPid: 2,
+      hook: 'down',
+      hookToken: 'down-2',
+      needsDown: 0,
+    });
   });
 });
